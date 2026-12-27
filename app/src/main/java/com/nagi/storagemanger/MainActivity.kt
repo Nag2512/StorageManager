@@ -8,15 +8,25 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.util.Log
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import com.nagi.storagemanger.data.ScanSummary
+import com.nagi.storagemanger.data.StorageScanner
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var statusText: TextView
     private var hasPromptedForManageStorage = false
+
+    private val scanner = StorageScanner()
+    private var scanJob: Job? = null
 
     private val legacyPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
@@ -36,7 +46,7 @@ class MainActivity : ComponentActivity() {
 
         statusText = TextView(this).apply {
             text = "Checking storage access..."
-            textSize = 18f
+            textSize = 16f
         }
 
         val root = LinearLayout(this).apply {
@@ -92,10 +102,48 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onStorageAccessResult(granted: Boolean) {
-        statusText.text = if (granted) {
-            "Storage access: GRANTED\nReady for directory scan."
-        } else {
-            "Storage access: DENIED\nEnable All files access in Settings to scan."
+        if (!granted) {
+            scanJob?.cancel()
+            statusText.text = "Storage access: DENIED\nEnable All files access in Settings to scan."
+            return
         }
+
+        scanJob?.cancel()
+        statusText.text = "Storage access: GRANTED\nScanning storage..."
+
+        scanJob = lifecycleScope.launch {
+            val summary = scanner.scanExternalStorage { progress ->
+                runOnUiThread {
+                    statusText.text =
+                        "Scanning (${progress.scannedTopLevel}/${progress.totalTopLevel}): ${progress.currentFolder}\n" +
+                                "Files so far: ${progress.filesSoFar}"
+                }
+            }
+            renderScanSummary(summary)
+        }
+    }
+
+    private fun renderScanSummary(summary: ScanSummary) {
+        val lines = buildString {
+            appendLine("Total: ${formatBytes(summary.totalBytes)} (${summary.totalFiles} files, ${summary.durationMs} ms)")
+            appendLine()
+            summary.folders.take(12).forEach { folder ->
+                appendLine("${folder.name} — ${formatBytes(folder.totalBytes)} (${folder.fileCount} files)")
+            }
+        }
+        Log.d("StorageScanner", lines)
+        statusText.text = lines
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var idx = -1
+        while (value >= 1024.0 && idx < units.lastIndex) {
+            value /= 1024.0
+            idx++
+        }
+        return String.format(Locale.US, "%.1f %s", value, units[idx])
     }
 }
