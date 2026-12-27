@@ -80,7 +80,8 @@ import java.util.Locale
 
 enum class ViewMode(val label: String) {
     EXTENSIONS("Extensions"),
-    FOLDERS("Folders")
+    FOLDERS("Folders"),
+    LARGEST("Largest")
 }
 
 enum class SortOption(val label: String) {
@@ -143,53 +144,76 @@ fun StorageManagerScreen(
     val query = searchQuery.trim()
     val activeExtensionGroup = summary?.extensionGroups?.firstOrNull { it.extension == selectedExtension }
 
-    val filteredExtensions = summary?.extensionGroups.orEmpty()
-        .filter { group ->
-            query.isBlank() || group.extension.contains(query, ignoreCase = true)
-        }
-        .let { list ->
-            val comparator: Comparator<ExtensionGroup> = when (sortOption) {
-                SortOption.SIZE -> compareBy { it.totalBytes }
-                SortOption.MODIFIED -> compareBy { it.lastModified }
-                SortOption.FILES -> compareBy { it.fileCount }
-                SortOption.NAME -> compareBy { it.extension.lowercase(Locale.US) }
+    val filteredExtensions = remember(summary, query, sortOption, sortDescending) {
+        summary?.extensionGroups.orEmpty()
+            .filter { group ->
+                query.isBlank() || group.extension.contains(query, ignoreCase = true)
             }
-            if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
-        }
+            .let { list ->
+                val comparator: Comparator<ExtensionGroup> = when (sortOption) {
+                    SortOption.SIZE -> compareBy { it.totalBytes }
+                    SortOption.MODIFIED -> compareBy { it.lastModified }
+                    SortOption.FILES -> compareBy { it.fileCount }
+                    SortOption.NAME -> compareBy { it.extension.lowercase(Locale.US) }
+                }
+                if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
+            }
+    }
 
-    val filteredExtensionFiles = activeExtensionGroup?.files.orEmpty()
-        .filter { entry ->
-            query.isBlank() ||
-                    entry.name.contains(query, ignoreCase = true) ||
-                    entry.path.contains(query, ignoreCase = true)
-        }
-        .let { list ->
-            val comparator: Comparator<FolderSize> = when (sortOption) {
-                SortOption.SIZE -> compareBy { it.totalBytes }
-                SortOption.MODIFIED -> compareBy { it.lastModified }
-                SortOption.FILES -> compareBy { it.fileCount }
-                SortOption.NAME -> compareBy { it.name.lowercase(Locale.US) }
+    val filteredExtensionFiles = remember(activeExtensionGroup, query, sortOption, sortDescending) {
+        activeExtensionGroup?.files.orEmpty()
+            .filter { entry ->
+                query.isBlank() ||
+                        entry.name.contains(query, ignoreCase = true) ||
+                        entry.path.contains(query, ignoreCase = true)
             }
-            if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
-        }
+            .let { list ->
+                val comparator: Comparator<FolderSize> = when (sortOption) {
+                    SortOption.SIZE -> compareBy { it.totalBytes }
+                    SortOption.MODIFIED -> compareBy { it.lastModified }
+                    SortOption.FILES -> compareBy { it.fileCount }
+                    SortOption.NAME -> compareBy { it.name.lowercase(Locale.US) }
+                }
+                if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
+            }
+    }
 
-    val filteredFolders = summary?.folders.orEmpty()
-        .filter { entry ->
-            query.isBlank() || entry.name.contains(query, ignoreCase = true)
-        }
-        .let { list ->
-            val comparator: Comparator<FolderSize> = when (sortOption) {
-                SortOption.SIZE -> compareBy { it.totalBytes }
-                SortOption.MODIFIED -> compareBy { it.lastModified }
-                SortOption.FILES -> compareBy { it.fileCount }
-                SortOption.NAME -> compareBy { it.name.lowercase(Locale.US) }
+    val filteredFolders = remember(summary, query, sortOption, sortDescending) {
+        summary?.folders.orEmpty()
+            .filter { entry ->
+                query.isBlank() || entry.name.contains(query, ignoreCase = true)
             }
-            if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
-        }
+            .let { list ->
+                val comparator: Comparator<FolderSize> = when (sortOption) {
+                    SortOption.SIZE -> compareBy { it.totalBytes }
+                    SortOption.MODIFIED -> compareBy { it.lastModified }
+                    SortOption.FILES -> compareBy { it.fileCount }
+                    SortOption.NAME -> compareBy { it.name.lowercase(Locale.US) }
+                }
+                if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
+            }
+    }
+
+    val largestFiles = remember(summary, query) {
+        summary?.extensionGroups.orEmpty()
+            .asSequence()
+            .flatMap { it.files.asSequence() }
+            .filter { entry ->
+                !entry.isDirectory && (
+                        query.isBlank() ||
+                                entry.name.contains(query, ignoreCase = true) ||
+                                entry.path.contains(query, ignoreCase = true)
+                        )
+            }
+            .sortedByDescending { it.totalBytes }
+            .take(50)
+            .toList()
+    }
 
     val selectablePaths = when (viewMode) {
         ViewMode.EXTENSIONS -> if (selectedExtension != null) filteredExtensionFiles.map { it.path } else emptyList()
         ViewMode.FOLDERS -> filteredFolders.map { it.path }
+        ViewMode.LARGEST -> largestFiles.map { it.path }
     }
     val allVisibleSelected = selectablePaths.isNotEmpty() &&
             selectablePaths.all { selectedPaths.contains(it) }
@@ -204,6 +228,7 @@ fun StorageManagerScreen(
                 else filteredExtensions.isNotEmpty()
             }
             ViewMode.FOLDERS -> filteredFolders.isNotEmpty()
+            ViewMode.LARGEST -> largestFiles.isNotEmpty()
         }
         if (hasItems) {
             listState.scrollToItem(0)
@@ -215,6 +240,7 @@ fun StorageManagerScreen(
             val label = if (selectedExtension == "no ext") "No extension" else ".$selectedExtension"
             "$label • $currentPath"
         }
+        viewMode == ViewMode.LARGEST -> "Top 50 largest files • $currentPath"
         else -> currentPath
     }
 
@@ -316,7 +342,9 @@ fun StorageManagerScreen(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ViewMode.entries.forEach { mode ->
@@ -384,6 +412,8 @@ fun StorageManagerScreen(
                                 "Filter files or paths..."
                             viewMode == ViewMode.EXTENSIONS ->
                                 "Filter extensions (e.g. mp4, apk, jpg)..."
+                            viewMode == ViewMode.LARGEST ->
+                                "Filter largest files..."
                             else ->
                                 "Filter files or folders..."
                         }
@@ -495,6 +525,37 @@ fun StorageManagerScreen(
                                 EntryRow(
                                     entry = entry,
                                     totalBytes = summary?.totalBytes ?: 0L,
+                                    selectionMode = selectionMode,
+                                    isSelected = selectedPaths.contains(entry.path),
+                                    onLongPress = { onEntryLongPress(entry) },
+                                    onToggleSelect = { onToggleEntrySelection(entry) },
+                                    onClick = { onEntryClick(entry) },
+                                    onDeleteClick = { onDeleteClick(entry) }
+                                )
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                }
+
+                ViewMode.LARGEST -> {
+                    if (largestFiles.isEmpty()) {
+                        EmptyStateCard(
+                            isScanning = isScanning,
+                            searchQuery = searchQuery,
+                            hasSummary = summary != null
+                        )
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 16.dp)
+                        ) {
+                            items(largestFiles, key = { it.path }) { entry ->
+                                EntryRow(
+                                    entry = entry,
+                                    totalBytes = summary?.totalBytes ?: 0L,
+                                    showPathSubtitle = true,
                                     selectionMode = selectionMode,
                                     isSelected = selectedPaths.contains(entry.path),
                                     onLongPress = { onEntryLongPress(entry) },

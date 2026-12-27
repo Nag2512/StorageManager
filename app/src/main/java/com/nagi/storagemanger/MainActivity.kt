@@ -16,7 +16,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
@@ -25,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModelProvider
 import com.nagi.storagemanger.ui.DeleteConfirmDialog
 import com.nagi.storagemanger.ui.FileInfoDialog
 import com.nagi.storagemanger.ui.StorageManagerScreen
@@ -35,7 +35,9 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: StorageViewModel by viewModels()
+    private val viewModel by lazy {
+        ViewModelProvider(this)[StorageViewModel::class.java]
+    }
     private var hasPromptedForManageStorage = false
 
     private val legacyPermissionLauncher =
@@ -52,6 +54,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+        }
 
         viewModel.onStorageAccessResult(hasStoragePermission())
 
@@ -143,6 +151,33 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                viewModel.lastExportedFile?.let { file ->
+                    AlertDialog(
+                        onDismissRequest = { viewModel.lastExportedFile = null },
+                        title = { Text("Report exported") },
+                        text = { Text("Saved ${file.name} to Download/StorageManagerReports.") },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.lastExportedFile = null
+                                        openFileExternally(file)
+                                    }
+                                ) { Text("Open") }
+                                TextButton(
+                                    onClick = {
+                                        viewModel.lastExportedFile = null
+                                        shareFileExternally(file)
+                                    }
+                                ) { Text("Share") }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { viewModel.lastExportedFile = null }) { Text("Close") }
+                        }
+                    )
+                }
+
                 if (viewModel.confirmBatchMove) {
                     val count = viewModel.selectedPaths.size
                     AlertDialog(
@@ -158,7 +193,7 @@ class MainActivity : ComponentActivity() {
                             TextButton(
                                 onClick = {
                                     viewModel.confirmBatchMove = false
-                                    viewModel.moveBatchToSdCard(viewModel.selectedPaths.toList(), rescan)
+                                    viewModel.moveBatchToSdCard(viewModel.selectedPaths.toList())
                                 }
                             ) {
                                 Text("Move")
@@ -168,6 +203,33 @@ class MainActivity : ComponentActivity() {
                             TextButton(onClick = { viewModel.confirmBatchMove = false }) {
                                 Text("Cancel")
                             }
+                        }
+                    )
+                }
+
+                viewModel.lastMoveResult?.let { result ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            viewModel.lastMoveResult = null
+                            rescan()
+                        },
+                        title = {
+                            Text(if (result.failedCount == 0) "SD move complete" else "SD move finished with errors")
+                        },
+                        text = {
+                            val summaryText = "Moved ${result.movedCount} items" +
+                                    if (result.failedCount > 0) ", ${result.failedCount} failed." else "."
+                            val details = result.failedItems.take(8)
+                                .joinToString("\n") { "• ${File(it.path).name}: ${it.reason}" }
+                            Text(if (details.isNotEmpty()) "$summaryText\n\n$details" else summaryText)
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    viewModel.lastMoveResult = null
+                                    rescan()
+                                }
+                            ) { Text("OK") }
                         }
                     )
                 }

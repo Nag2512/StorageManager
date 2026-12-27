@@ -10,11 +10,13 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.nagi.storagemanger.data.FolderSize
+import com.nagi.storagemanger.data.MoveResult
 import com.nagi.storagemanger.data.ReportExporter
 import com.nagi.storagemanger.data.ScanProgress
 import com.nagi.storagemanger.data.ScanSummary
-import com.nagi.storagemanger.data.SdCardMover
 import com.nagi.storagemanger.data.StorageScanner
+import com.nagi.storagemanger.service.SdMoveService
+import com.nagi.storagemanger.service.SdMoveState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,7 +27,6 @@ import java.io.File
 class StorageViewModel(application: Application) : AndroidViewModel(application) {
 
     private val scanner = StorageScanner()
-    private val mover = SdCardMover(application.applicationContext)
     private val exporter = ReportExporter()
     private var scanJob: Job? = null
 
@@ -56,6 +57,8 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
     val selectedPaths = mutableStateListOf<String>()
 
     var showExportFormatDialog by mutableStateOf(false)
+    var lastExportedFile by mutableStateOf<File?>(null)
+    var lastMoveResult by mutableStateOf<MoveResult?>(null)
     var pendingDeleteEntry by mutableStateOf<FolderSize?>(null)
     var confirmBatchDelete by mutableStateOf(false)
     var confirmBatchMove by mutableStateOf(false)
@@ -73,7 +76,26 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         get() = when (viewMode) {
             ViewMode.EXTENSIONS -> selectedExtension != null
             ViewMode.FOLDERS -> dirStack.size > 1
+            ViewMode.LARGEST -> false
         }
+
+    init {
+        viewModelScope.launch {
+            SdMoveState.lastResult.collect { result ->
+                if (result != null) {
+                    lastMoveResult = result
+                    statusMessage = if (result.sdRootName == null) {
+                        "No writable SD card detected."
+                    } else if (result.failedCount == 0) {
+                        "Moved ${result.movedCount} items to${result.sdRootName} (*_ext)"
+                    } else {
+                        "Moved ${result.movedCount} items,${result.failedCount} failed"
+                    }
+                    SdMoveState.clearResult()
+                }
+            }
+        }
+    }
 
     fun onStorageAccessResult(granted: Boolean) {
         hasPermission = granted
@@ -257,22 +279,11 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun moveBatchToSdCard(paths: List<String>, onDoneRescan: () -> Unit) {
-        viewModelScope.launch {
-            val result = mover.moveBatchToSdCard(paths, rootPath)
-            if (result.sdRootName == null) {
-                statusMessage = "No writable SD card detected."
-                return@launch
-            }
-
-            clearSelection()
-            statusMessage = if (result.failedCount == 0) {
-                "Moved ${result.movedCount} items to ${result.sdRootName} (*_ext)"
-            } else {
-                "Moved ${result.movedCount} items, ${result.failedCount} failed (SD write restriction?)"
-            }
-            onDoneRescan()
-        }
+    fun moveBatchToSdCard(paths: List<String>) {
+        if (paths.isEmpty()) return
+        clearSelection()
+        statusMessage = "Moving ${paths.size} items to SD card (see notification)..."
+        SdMoveService.start(getApplication(), paths, rootPath)
     }
 
     fun exportReport(asJson: Boolean) {
@@ -282,6 +293,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch {
             val exportedFile = exporter.export(currentSummary, asJson)
+            lastExportedFile = exportedFile
             statusMessage = "Exported ${exportedFile.name} to Download/StorageManagerReports"
         }
     }

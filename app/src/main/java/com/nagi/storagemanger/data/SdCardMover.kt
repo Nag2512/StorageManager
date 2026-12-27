@@ -6,10 +6,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+data class MoveProgress(
+    val currentIndex: Int,
+    val totalCount: Int,
+    val currentName: String,
+    val movedSoFar: Int,
+    val failedSoFar: Int
+)
+
+data class MoveFailure(
+    val path: String,
+    val reason: String
+)
+
 data class MoveResult(
     val movedCount: Int,
     val failedCount: Int,
-    val sdRootName: String?
+    val sdRootName: String?,
+    val failedItems: List<MoveFailure> = emptyList()
 )
 
 class SdCardMover(private val context: Context) {
@@ -69,40 +83,62 @@ class SdCardMover(private val context: Context) {
 
     suspend fun moveBatchToSdCard(
         paths: List<String>,
-        baseRootPath: String
+        baseRootPath: String,
+        onProgress: ((MoveProgress) -> Unit)? = null
     ): MoveResult = withContext(Dispatchers.IO) {
         val sdRoot = findSdCardRoot()
-            ?: return@withContext MoveResult(movedCount = 0, failedCount = paths.size, sdRootName = null)
+            ?: return@withContext MoveResult(
+                movedCount = 0,
+                failedCount = paths.size,
+                sdRootName = null,
+                failedItems = paths.map { MoveFailure(it, "No writable SD card detected") }
+            )
 
         val normalizedBase = baseRootPath.trimEnd('/')
         var moved = 0
-        var failed = 0
+        val failures = mutableListOf<MoveFailure>()
 
-        for (path in paths) {
+        paths.forEachIndexed { index, path ->
             val src = File(path)
+            val name = src.name.ifEmpty { path }
+            onProgress?.invoke(
+                MoveProgress(
+                    currentIndex = index + 1,
+                    totalCount = paths.size,
+                    currentName = name,
+                    movedSoFar = moved,
+                    failedSoFar = failures.size
+                )
+            )
+
             if (!src.exists()) {
-                failed++
-                continue
+                failures.add(MoveFailure(path, "Source file no longer exists"))
+                return@forEachIndexed
             }
 
             val dst = resolveDestination(src, sdRoot, normalizedBase)
-            val ok = if (src.isDirectory) {
+            val error = if (src.isDirectory) {
                 copyAndDeleteDir(src, dst)
             } else {
                 copyAndDeleteFile(src, dst)
             }
 
-            if (ok) moved++ else failed++
+            if (error == null) {
+                moved++
+            } else {
+                failures.add(MoveFailure(path, error))
+            }
         }
 
         MoveResult(
             movedCount = moved,
-            failedCount = failed,
-            sdRootName = sdRoot.name
+            failedCount = failures.size,
+            sdRootName = sdRoot.name,
+            failedItems = failures
         )
     }
 
-    private fun copyAndDeleteFile(src: File, dst: File): Boolean {
+    private fun copyAndDeleteFile(src: File, dst: File): String? {
         return try {
             dst.parentFile?.mkdirs()
             src.inputStream().use { input ->
@@ -111,27 +147,30 @@ class SdCardMover(private val context: Context) {
                 }
             }
             dst.setLastModified(src.lastModified())
-            if (dst.exists() && dst.length() == src.length()) {
-                src.delete()
-            } else {
-                false
+            if (!dst.exists() || dst.length() != src.length()) {
+                return "Size mismatch after copy"
             }
-        } catch (_: Exception) {
-            false
+            if (!src.delete()) {
+                return "Copied, but failed to delete source"
+            }
+            null
+        } catch (e: Exception) {
+            e.message ?: "Write error (EACCES or full SD card)"
         }
     }
 
-    private fun copyAndDeleteDir(srcDir: File, dstDir: File): Boolean {
+    private fun copyAndDeleteDir(srcDir: File, dstDir: File): String? {
         val items = srcDir.walkTopDown().toList()
         for (item in items) {
             val rel = item.relativeTo(srcDir).path
             val target = File(dstDir, rel)
             if (item.isDirectory) {
                 target.mkdirs()
-            } else if (!copyAndDeleteFile(item, target)) {
-                return false
+            } else {
+                val err = copyAndDeleteFile(item, target)
+                if (err != null) return "${item.name}: $err"
             }
         }
-        return srcDir.deleteRecursively()
+        return if (srcDir.deleteRecursively()) null else "Failed to remove empty source folder"
     }
 }
