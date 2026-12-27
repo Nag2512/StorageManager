@@ -22,9 +22,17 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModelProvider
+import com.nagi.storagemanger.scan.ScanNotifier
+import com.nagi.storagemanger.scan.ScanProgress
 import com.nagi.storagemanger.ui.DeleteConfirmDialog
 import com.nagi.storagemanger.ui.FileInfoDialog
 import com.nagi.storagemanger.ui.StorageManagerScreen
@@ -38,6 +46,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel by lazy {
         ViewModelProvider(this)[StorageViewModel::class.java]
     }
+    private val scanNotifier by lazy { ScanNotifier(this) }
     private var hasPromptedForManageStorage = false
 
     private val legacyPermissionLauncher =
@@ -54,6 +63,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        scanNotifier.ensureChannel()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -66,6 +76,63 @@ class MainActivity : ComponentActivity() {
         setContent {
             StorageMangerTheme {
                 val rescan = { viewModel.startScan(::ensureStorageAccess) }
+                var wasScanning by remember { mutableStateOf(false) }
+
+                LaunchedEffect(
+                    viewModel.isScanning,
+                    viewModel.progress,
+                    viewModel.statusMessage
+                ) {
+                    val rawProgress: Any? = viewModel.progress
+                    val current: Float = when (rawProgress) {
+                        is Number -> rawProgress.toFloat()
+                        else -> 0f
+                    }.coerceIn(0f, 1f)
+
+                    if (viewModel.isScanning) {
+                        wasScanning = true
+                    }
+
+                    val statusLower = viewModel.statusMessage.lowercase(Locale.US)
+                    val isCancelled = !viewModel.isScanning && "cancel" in statusLower
+                    val isFinished = !viewModel.isScanning && !isCancelled && (
+                            wasScanning ||
+                                    current > 0f ||
+                                    "complete" in statusLower ||
+                                    "done" in statusLower ||
+                                    "finished" in statusLower
+                            )
+
+                    if (!viewModel.isScanning && !isFinished && !isCancelled) {
+                        return@LaunchedEffect
+                    }
+
+                    val totalEstimate = 1000
+                    val scannedEstimate = if (isFinished && current == 0f) {
+                        totalEstimate
+                    } else {
+                        (current * totalEstimate).toInt().coerceIn(0, totalEstimate)
+                    }
+
+                    scanNotifier.notifyProgress(
+                        state = ScanProgress(
+                            isScanning = viewModel.isScanning,
+                            currentFolder = viewModel.statusMessage.ifBlank {
+                                if (isFinished) "Scan complete" else "Scanning"
+                            },
+                            scannedFiles = scannedEstimate,
+                            totalFilesEstimate = if (viewModel.isScanning && current <= 0f) 0 else totalEstimate,
+                            bytesScanned = 0L,
+                            isFinished = isFinished,
+                            isCancelled = isCancelled
+                        ),
+                        force = true
+                    )
+
+                    if (isFinished || isCancelled) {
+                        wasScanning = false
+                    }
+                }
 
                 BackHandler(enabled = viewModel.selectionMode || viewModel.canNavigateUp) {
                     viewModel.onBackPressed()
@@ -104,7 +171,11 @@ class MainActivity : ComponentActivity() {
                     onRequestExport = { viewModel.showExportFormatDialog = true },
                     onNavigateUp = viewModel::navigateUp,
                     onScanClick = rescan,
-                    onCancel = viewModel::cancelScan,
+                    onCancel = {
+                        viewModel.cancelScan()
+                        scanNotifier.cancelNotification()
+                        wasScanning = false
+                    },
                     onOpenSettings = ::openManageStorageSettings,
                     onEntryClick = { entry ->
                         if (entry.isDirectory) {
@@ -341,7 +412,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val appSpecificIntent = Intent(
                 Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:$packageName")
+                "package:$packageName".toUri()
             )
             try {
                 manageStorageLauncher.launch(appSpecificIntent)
