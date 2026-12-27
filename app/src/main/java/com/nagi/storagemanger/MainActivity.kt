@@ -10,41 +10,56 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -62,12 +77,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.nagi.storagemanger.data.ExtensionGroup
 import com.nagi.storagemanger.data.FolderSize
@@ -97,6 +116,21 @@ private enum class SortOption(val label: String) {
     NAME("Name")
 }
 
+private data class ChartSegment(
+    val label: String,
+    val bytes: Long,
+    val fraction: Float,
+    val color: Color
+)
+
+private val ChartPalette = listOf(
+    Color(0xFF1E56A0),
+    Color(0xFF2A9D8F),
+    Color(0xFFE76F51),
+    Color(0xFFF4A261),
+    Color(0xFF6D597A)
+)
+
 class MainActivity : ComponentActivity() {
 
     private val scanner = StorageScanner()
@@ -114,7 +148,14 @@ class MainActivity : ComponentActivity() {
     private var searchQuery by mutableStateOf("")
     private var sortOption by mutableStateOf(SortOption.SIZE)
     private var sortDescending by mutableStateOf(true)
+
+    private var selectionMode by mutableStateOf(false)
+    private val selectedPaths = mutableStateListOf<String>()
+
+    private var showExportFormatDialog by mutableStateOf(false)
     private var pendingDeleteEntry by mutableStateOf<FolderSize?>(null)
+    private var confirmBatchDelete by mutableStateOf(false)
+    private var inspectedFile by mutableStateOf<FolderSize?>(null)
 
     private val dirStack = mutableStateListOf<File>()
 
@@ -143,8 +184,12 @@ class MainActivity : ComponentActivity() {
                     ViewMode.FOLDERS -> dirStack.size > 1
                 }
 
-                BackHandler(enabled = canNavigateUp) {
-                    navigateUp()
+                BackHandler(enabled = selectionMode || canNavigateUp) {
+                    if (selectionMode) {
+                        clearSelection()
+                    } else {
+                        navigateUp()
+                    }
                 }
 
                 StorageManagerScreen(
@@ -160,12 +205,16 @@ class MainActivity : ComponentActivity() {
                     searchQuery = searchQuery,
                     sortOption = sortOption,
                     sortDescending = sortDescending,
+                    selectionMode = selectionMode,
+                    selectedPaths = selectedPaths,
                     onViewModeChange = { mode ->
+                        clearSelection()
                         viewMode = mode
                         selectedExtension = null
                         searchQuery = ""
                     },
                     onExtensionClick = { ext ->
+                        clearSelection()
                         selectedExtension = ext
                         searchQuery = ""
                     },
@@ -179,6 +228,39 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onToggleSortDirection = { sortDescending = !sortDescending },
+                    onExitSelectionMode = { clearSelection() },
+                    onEntryLongPress = { entry ->
+                        selectionMode = true
+                        if (!selectedPaths.contains(entry.path)) {
+                            selectedPaths.add(entry.path)
+                        }
+                    },
+                    onToggleEntrySelection = { entry ->
+                        if (selectedPaths.contains(entry.path)) {
+                            selectedPaths.remove(entry.path)
+                            if (selectedPaths.isEmpty()) selectionMode = false
+                        } else {
+                            selectedPaths.add(entry.path)
+                        }
+                    },
+                    onToggleSelectAll = { visiblePaths ->
+                        val allVisibleSelected = visiblePaths.isNotEmpty() &&
+                                visiblePaths.all { selectedPaths.contains(it) }
+                        if (allVisibleSelected) {
+                            selectedPaths.removeAll(visiblePaths.toSet())
+                            if (selectedPaths.isEmpty()) selectionMode = false
+                        } else {
+                            for (path in visiblePaths) {
+                                if (!selectedPaths.contains(path)) {
+                                    selectedPaths.add(path)
+                                }
+                            }
+                        }
+                    },
+                    onRequestBatchDelete = {
+                        if (selectedPaths.isNotEmpty()) confirmBatchDelete = true
+                    },
+                    onRequestExport = { showExportFormatDialog = true },
                     onNavigateUp = { navigateUp() },
                     onScanClick = { startScanIfPermitted() },
                     onCancel = { cancelScan() },
@@ -186,12 +268,47 @@ class MainActivity : ComponentActivity() {
                     onEntryClick = { entry ->
                         if (entry.isDirectory) {
                             openDirectory(File(entry.path))
+                        } else {
+                            inspectedFile = entry
                         }
                     },
                     onDeleteClick = { entry ->
                         pendingDeleteEntry = entry
                     }
                 )
+
+                if (showExportFormatDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showExportFormatDialog = false },
+                        title = { Text("Export scan report") },
+                        text = { Text("Choose a format to save under Download/StorageManagerReports.") },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        showExportFormatDialog = false
+                                        exportReport(asJson = false)
+                                    }
+                                ) {
+                                    Text("CSV")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        showExportFormatDialog = false
+                                        exportReport(asJson = true)
+                                    }
+                                ) {
+                                    Text("JSON")
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showExportFormatDialog = false }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
 
                 pendingDeleteEntry?.let { entry ->
                     DeleteConfirmDialog(
@@ -200,6 +317,51 @@ class MainActivity : ComponentActivity() {
                         onConfirm = {
                             pendingDeleteEntry = null
                             deleteEntry(entry)
+                        }
+                    )
+                }
+
+                if (confirmBatchDelete) {
+                    val count = selectedPaths.size
+                    AlertDialog(
+                        onDismissRequest = { confirmBatchDelete = false },
+                        title = { Text("Delete $count selected?") },
+                        text = {
+                            Text("This will permanently delete $count selected items and any subfolders inside them.")
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    confirmBatchDelete = false
+                                    deleteBatch(selectedPaths.toList())
+                                }
+                            ) {
+                                Text("Delete", color = MaterialTheme.colorScheme.error)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { confirmBatchDelete = false }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
+                inspectedFile?.let { fileEntry ->
+                    FileInfoDialog(
+                        entry = fileEntry,
+                        onDismiss = { inspectedFile = null },
+                        onOpen = {
+                            inspectedFile = null
+                            openFileExternally(File(fileEntry.path))
+                        },
+                        onShare = {
+                            inspectedFile = null
+                            shareFileExternally(File(fileEntry.path))
+                        },
+                        onDelete = {
+                            inspectedFile = null
+                            pendingDeleteEntry = fileEntry
                         }
                     )
                 }
@@ -212,6 +374,11 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         scanJob?.cancel()
         super.onDestroy()
+    }
+
+    private fun clearSelection() {
+        selectionMode = false
+        selectedPaths.clear()
     }
 
     private fun hasStoragePermission(): Boolean {
@@ -311,12 +478,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openDirectory(dir: File) {
+        clearSelection()
         searchQuery = ""
         dirStack.add(dir)
         startScan(dir)
     }
 
     private fun navigateUp() {
+        clearSelection()
         if (viewMode == ViewMode.EXTENSIONS && selectedExtension != null) {
             searchQuery = ""
             selectedExtension = null
@@ -338,6 +507,8 @@ class MainActivity : ComponentActivity() {
             }
 
             if (deleted) {
+                selectedPaths.remove(entry.path)
+                if (selectedPaths.isEmpty()) selectionMode = false
                 statusMessage = "Deleted ${entry.name}"
                 startScanIfPermitted()
             } else {
@@ -346,8 +517,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun deleteBatch(paths: List<String>) {
+        lifecycleScope.launch {
+            val (okCount, failCount) = withContext(Dispatchers.IO) {
+                var ok = 0
+                var fail = 0
+                for (path in paths) {
+                    val target = File(path)
+                    val deleted = if (!target.exists()) {
+                        false
+                    } else if (target.isDirectory) {
+                        target.deleteRecursively()
+                    } else {
+                        target.delete()
+                    }
+                    if (deleted) ok++ else fail++
+                }
+                ok to fail
+            }
+
+            clearSelection()
+            statusMessage = if (failCount == 0) {
+                "Deleted $okCount items"
+            } else {
+                "Deleted $okCount items ($failCount failed)"
+            }
+            startScanIfPermitted()
+        }
+    }
+
+    private fun guessMimeType(file: File): String {
+        val ext = file.extension.lowercase(Locale.US)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    }
+
+    private fun contentUriFor(file: File): Uri? {
+        return try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: Exception) {
+            Log.e("StorageManager", "FileProvider URI failed", e)
+            statusMessage = "Share/Open requires FileProvider config in AndroidManifest."
+            null
+        }
+    }
+
+    private fun openFileExternally(file: File) {
+        if (!file.exists()) {
+            statusMessage = "File no longer exists."
+            return
+        }
+        val uri = contentUriFor(file) ?: return
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, guessMimeType(file))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            statusMessage = "No app found to open ${file.name}."
+        }
+    }
+
+    private fun shareFileExternally(file: File) {
+        if (!file.exists()) {
+            statusMessage = "File no longer exists."
+            return
+        }
+        val uri = contentUriFor(file) ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = guessMimeType(file)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(shareIntent, "Share ${file.name}"))
+        } catch (_: ActivityNotFoundException) {
+            statusMessage = "Unable to share ${file.name}."
+        }
+    }
+
+    private fun exportReport(asJson: Boolean) {
+        val currentSummary = summary ?: run {
+            statusMessage = "Run a scan before exporting."
+            return
+        }
+        lifecycleScope.launch {
+            val exportedFile = withContext(Dispatchers.IO) {
+                val baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val outDir = File(baseDir, "StorageManagerReports").apply { mkdirs() }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val ext = if (asJson) "json" else "csv"
+                val file = File(outDir, "scan_report_$stamp.$ext")
+
+                val content = if (asJson) {
+                    buildJsonReport(currentSummary)
+                } else {
+                    buildCsvReport(currentSummary)
+                }
+                file.writeText(content, Charsets.UTF_8)
+                file
+            }
+            statusMessage = "Exported ${exportedFile.name} to Download/StorageManagerReports"
+        }
+    }
+
+    private fun buildCsvReport(report: ScanSummary): String {
+        val sb = StringBuilder()
+        sb.appendLine("type,name,extension,path,bytes,files,last_modified_epoch")
+        for (group in report.extensionGroups) {
+            sb.appendLine(
+                "extension,${escapeCsv(group.extension)},${escapeCsv(group.extension)},," +
+                        "${group.totalBytes},${group.fileCount},${group.lastModified}"
+            )
+        }
+        for (entry in report.folders) {
+            val kind = if (entry.isDirectory) "folder" else "file"
+            val ext = if (entry.isDirectory) "" else entry.extensionOrEmpty()
+            sb.appendLine(
+                "$kind,${escapeCsv(entry.name)},${escapeCsv(ext)},${escapeCsv(entry.path)}," +
+                        "${entry.totalBytes},${entry.fileCount},${entry.lastModified}"
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun buildJsonReport(report: ScanSummary): String {
+        val extItems = report.extensionGroups.joinToString(",\n") { g ->
+            "    {\"extension\": \"${escapeJson(g.extension)}\", \"bytes\": ${g.totalBytes}, \"files\": ${g.fileCount}, \"lastModified\": ${g.lastModified}}"
+        }
+        val entryItems = report.folders.joinToString(",\n") { e ->
+            "    {\"name\": \"${escapeJson(e.name)}\", \"path\": \"${escapeJson(e.path)}\", \"isDirectory\": ${e.isDirectory}, \"bytes\": ${e.totalBytes}, \"files\": ${e.fileCount}, \"lastModified\": ${e.lastModified}}"
+        }
+        return buildString {
+            appendLine("{")
+            appendLine("  \"rootPath\": \"${escapeJson(report.rootPath)}\",")
+            appendLine("  \"totalBytes\": ${report.totalBytes},")
+            appendLine("  \"totalFiles\": ${report.totalFiles},")
+            appendLine("  \"durationMs\": ${report.durationMs},")
+            appendLine("  \"extensions\": [\n$extItems\n  ],")
+            appendLine("  \"entries\": [\n$entryItems\n  ]")
+            appendLine("}")
+        }
+    }
+
     private fun startScan(targetDir: File) {
         scanJob?.cancel()
+        clearSelection()
         isScanning = true
         progress = null
         statusMessage = "Scanning ${targetDir.name.ifEmpty { "/" }}..."
@@ -401,11 +716,19 @@ private fun StorageManagerScreen(
     searchQuery: String,
     sortOption: SortOption,
     sortDescending: Boolean,
+    selectionMode: Boolean,
+    selectedPaths: List<String>,
     onViewModeChange: (ViewMode) -> Unit,
     onExtensionClick: (String) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSortOptionChange: (SortOption) -> Unit,
     onToggleSortDirection: () -> Unit,
+    onExitSelectionMode: () -> Unit,
+    onEntryLongPress: (FolderSize) -> Unit,
+    onToggleEntrySelection: (FolderSize) -> Unit,
+    onToggleSelectAll: (List<String>) -> Unit,
+    onRequestBatchDelete: () -> Unit,
+    onRequestExport: () -> Unit,
     onNavigateUp: () -> Unit,
     onScanClick: () -> Unit,
     onCancel: () -> Unit,
@@ -460,7 +783,15 @@ private fun StorageManagerScreen(
             if (sortDescending) list.sortedWith(comparator.reversed()) else list.sortedWith(comparator)
         }
 
+    val selectablePaths = when (viewMode) {
+        ViewMode.EXTENSIONS -> if (selectedExtension != null) filteredExtensionFiles.map { it.path } else emptyList()
+        ViewMode.FOLDERS -> filteredFolders.map { it.path }
+    }
+    val allVisibleSelected = selectablePaths.isNotEmpty() &&
+            selectablePaths.all { selectedPaths.contains(it) }
+
     val listState = rememberLazyListState()
+    var menuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(viewMode, selectedExtension, sortOption, sortDescending, searchQuery, currentPath) {
         val hasItems = when (viewMode) {
@@ -490,14 +821,14 @@ private fun StorageManagerScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 36.dp, bottom = 8.dp, start = 8.dp, end = 16.dp),
+                        .padding(top = 36.dp, bottom = 8.dp, start = 8.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (canNavigateUp) {
-                        IconButton(onClick = onNavigateUp) {
+                    if (canNavigateUp || selectionMode) {
+                        IconButton(onClick = if (selectionMode) onExitSelectionMode else onNavigateUp) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back"
+                                imageVector = if (selectionMode) Icons.Default.Close else Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = if (selectionMode) "Exit selection" else "Back"
                             )
                         }
                     } else {
@@ -505,7 +836,7 @@ private fun StorageManagerScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "StorageManager",
+                            text = if (selectionMode) "${selectedPaths.size} selected" else "StorageManager",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -515,6 +846,27 @@ private fun StorageManagerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "More options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Export") },
+                                enabled = summary != null && !isScanning,
+                                onClick = {
+                                    menuExpanded = false
+                                    onRequestExport()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -569,6 +921,41 @@ private fun StorageManagerScreen(
                         onClick = { onViewModeChange(mode) },
                         label = { Text(mode.label) }
                     )
+                }
+            }
+
+            if (selectionMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { onToggleSelectAll(selectablePaths) },
+                        enabled = selectablePaths.isNotEmpty(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (allVisibleSelected) {
+                                Icons.Default.CheckBox
+                            } else {
+                                Icons.Default.CheckBoxOutlineBlank
+                            },
+                            contentDescription = null
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (allVisibleSelected) "Deselect all" else "Select all")
+                    }
+                    if (selectedPaths.isNotEmpty()) {
+                        Button(
+                            onClick = onRequestBatchDelete,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(imageVector = Icons.Default.Delete, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Delete (${selectedPaths.size})")
+                        }
+                    }
                 }
             }
 
@@ -643,6 +1030,10 @@ private fun StorageManagerScreen(
                                         entry = entry,
                                         totalBytes = activeExtensionGroup?.totalBytes ?: summary?.totalBytes ?: 0L,
                                         showPathSubtitle = true,
+                                        selectionMode = selectionMode,
+                                        isSelected = selectedPaths.contains(entry.path),
+                                        onLongPress = { onEntryLongPress(entry) },
+                                        onToggleSelect = { onToggleEntrySelection(entry) },
                                         onClick = { onEntryClick(entry) },
                                         onDeleteClick = { onDeleteClick(entry) }
                                     )
@@ -691,6 +1082,10 @@ private fun StorageManagerScreen(
                                 EntryRow(
                                     entry = entry,
                                     totalBytes = summary?.totalBytes ?: 0L,
+                                    selectionMode = selectionMode,
+                                    isSelected = selectedPaths.contains(entry.path),
+                                    onLongPress = { onEntryLongPress(entry) },
+                                    onToggleSelect = { onToggleEntrySelection(entry) },
                                     onClick = { onEntryClick(entry) },
                                     onDeleteClick = { onDeleteClick(entry) }
                                 )
@@ -698,6 +1093,120 @@ private fun StorageManagerScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SummaryCard(
+    summary: ScanSummary?,
+    statusMessage: String,
+    isScanning: Boolean,
+    progress: ScanProgress?
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = summary?.let { formatBytes(it.totalBytes) } ?: "--",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = summary?.let { "${it.totalFiles} files • ${it.durationMs} ms" } ?: statusMessage,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (summary != null && summary.totalBytes > 0L && summary.extensionGroups.isNotEmpty()) {
+                BreakdownChart(summary = summary)
+            }
+            if (isScanning) {
+                val fraction = progress?.let {
+                    if (it.totalTopLevel > 0) it.scannedTopLevel.toFloat() / it.totalTopLevel else null
+                }
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                progress?.let {
+                    Text(
+                        text = "${it.currentFolder} (${it.filesSoFar} files)",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreakdownChart(summary: ScanSummary) {
+    val total = summary.totalBytes.coerceAtLeast(1L).toFloat()
+    val top = summary.extensionGroups.take(4)
+    val otherBytes = summary.extensionGroups.drop(4).sumOf { it.totalBytes }
+
+    val segments = buildList {
+        top.forEachIndexed { idx, g ->
+            val label = if (g.extension == "no ext") "Other" else ".${g.extension}"
+            add(ChartSegment(label, g.totalBytes, g.totalBytes / total, ChartPalette[idx % ChartPalette.size]))
+        }
+        if (otherBytes > 0L) {
+            add(ChartSegment("Other", otherBytes, otherBytes / total, ChartPalette[4]))
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(10.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            segments.forEach { seg ->
+                Box(
+                    modifier = Modifier
+                        .weight(seg.fraction.coerceAtLeast(0.01f))
+                        .fillMaxHeight()
+                        .background(seg.color)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            segments.forEach { seg ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(seg.color)
+                    )
+                    Text(
+                        text = "${seg.label} ${String.format(Locale.US, "%.0f%%", seg.fraction * 100f)}",
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
             }
         }
@@ -784,62 +1293,16 @@ private fun ExtensionRow(
     }
 }
 
-@Composable
-private fun SummaryCard(
-    summary: ScanSummary?,
-    statusMessage: String,
-    isScanning: Boolean,
-    progress: ScanProgress?
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = summary?.let { formatBytes(it.totalBytes) } ?: "--",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = summary?.let { "${it.totalFiles} files • ${it.durationMs} ms" } ?: statusMessage,
-                style = MaterialTheme.typography.bodyMedium
-            )
-            if (isScanning) {
-                val fraction = progress?.let {
-                    if (it.totalTopLevel > 0) it.scannedTopLevel.toFloat() / it.totalTopLevel else null
-                }
-                if (fraction != null) {
-                    LinearProgressIndicator(
-                        progress = { fraction.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-                progress?.let {
-                    Text(
-                        text = "${it.currentFolder} (${it.filesSoFar} files)",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
-}
-
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EntryRow(
     entry: FolderSize,
     totalBytes: Long,
     showPathSubtitle: Boolean = false,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongPress: () -> Unit = {},
+    onToggleSelect: () -> Unit = {},
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -853,11 +1316,20 @@ private fun EntryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = entry.isDirectory, onClick = onClick)
+            .combinedClickable(
+                onClick = { if (selectionMode) onToggleSelect() else onClick() },
+                onLongClick = onLongPress
+            )
             .padding(vertical = 10.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        if (selectionMode) {
+            Checkbox(
+                checked = isSelected,
+                onCheckedChange = { onToggleSelect() }
+            )
+        }
         Icon(
             imageVector = if (entry.isDirectory) Icons.Default.Folder else Icons.Default.Description,
             contentDescription = null,
@@ -900,21 +1372,62 @@ private fun EntryRow(
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold
         )
-        IconButton(onClick = onDeleteClick) {
+        if (!selectionMode) {
+            IconButton(onClick = onDeleteClick) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete ${entry.name}",
+                    tint = MaterialTheme.colorScheme.error
+                )
+            }
+            if (entry.isDirectory) {
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = "Open folder",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
             Icon(
-                imageVector = Icons.Default.Delete,
-                contentDescription = "Delete ${entry.name}",
-                tint = MaterialTheme.colorScheme.error
-            )
-        }
-        if (entry.isDirectory) {
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = "Open folder",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                imageVector = if (isSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
             )
         }
     }
+}
+
+@Composable
+private fun FileInfoDialog(
+    entry: FolderSize,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Size: ${formatBytes(entry.totalBytes)}")
+                Text("Modified: ${if (entry.lastModified > 0L) formatDate(entry.lastModified) else "Unknown"}")
+                Text("Path: ${entry.path}", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onOpen) { Text("Open") }
+                TextButton(onClick = onShare) { Text("Share") }
+                TextButton(onClick = onDelete) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }
 
 @Composable
@@ -945,6 +1458,19 @@ private fun DeleteConfirmDialog(
         }
     )
 }
+
+private fun FolderSize.extensionOrEmpty(): String {
+    val idx = name.lastIndexOf('.')
+    return if (idx <= 0 || idx == name.lastIndex) "" else name.substring(idx + 1).lowercase(Locale.US)
+}
+
+private fun escapeCsv(value: String): String {
+    val safe = value.replace("\"", "\"\"")
+    return "\"$safe\""
+}
+
+private fun escapeJson(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
 
 private fun formatDate(epochMs: Long): String {
     val fmt = SimpleDateFormat("dd MMM yyyy", Locale.US)
