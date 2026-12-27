@@ -17,16 +17,26 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
@@ -83,11 +93,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.progress,
                     viewModel.statusMessage
                 ) {
-                    val rawProgress: Any? = viewModel.progress
-                    val current: Float = when (rawProgress) {
-                        is Number -> rawProgress.toFloat()
-                        else -> 0f
-                    }.coerceIn(0f, 1f)
+                    val current: Float = extractProgressFraction(viewModel.progress)
 
                     if (viewModel.isScanning) {
                         wasScanning = true
@@ -138,56 +144,63 @@ class MainActivity : ComponentActivity() {
                     viewModel.onBackPressed()
                 }
 
-                StorageManagerScreen(
-                    hasPermission = viewModel.hasPermission,
-                    isScanning = viewModel.isScanning,
-                    statusMessage = viewModel.statusMessage,
-                    progress = viewModel.progress,
-                    summary = viewModel.summary,
-                    currentPath = viewModel.currentPath,
-                    canNavigateUp = viewModel.canNavigateUp,
-                    viewMode = viewModel.viewMode,
-                    selectedExtension = viewModel.selectedExtension,
-                    searchQuery = viewModel.searchQuery,
-                    sortOption = viewModel.sortOption,
-                    sortDescending = viewModel.sortDescending,
-                    selectionMode = viewModel.selectionMode,
-                    selectedPaths = viewModel.selectedPaths,
-                    onViewModeChange = viewModel::onViewModeChange,
-                    onExtensionClick = viewModel::onExtensionClick,
-                    onSearchQueryChange = viewModel::onSearchQueryChange,
-                    onSortOptionChange = viewModel::onSortOptionChange,
-                    onToggleSortDirection = viewModel::onToggleSortDirection,
-                    onExitSelectionMode = viewModel::clearSelection,
-                    onEntryLongPress = viewModel::onEntryLongPress,
-                    onToggleEntrySelection = viewModel::onToggleEntrySelection,
-                    onToggleSelectAll = viewModel::onToggleSelectAll,
-                    onRequestBatchMove = {
-                        if (viewModel.selectedPaths.isNotEmpty()) viewModel.confirmBatchMove = true
-                    },
-                    onRequestBatchDelete = {
-                        if (viewModel.selectedPaths.isNotEmpty()) viewModel.confirmBatchDelete = true
-                    },
-                    onRequestExport = { viewModel.showExportFormatDialog = true },
-                    onNavigateUp = viewModel::navigateUp,
-                    onScanClick = rescan,
-                    onCancel = {
-                        viewModel.cancelScan()
-                        scanNotifier.cancelNotification()
-                        wasScanning = false
-                    },
-                    onOpenSettings = ::openManageStorageSettings,
-                    onEntryClick = { entry ->
-                        if (entry.isDirectory) {
-                            viewModel.openDirectory(File(entry.path))
-                        } else {
-                            viewModel.inspectedFile = entry
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        DeveloperWatermark(modifier = Modifier.statusBarsPadding())
+                        Box(modifier = Modifier.weight(1f)) {
+                            StorageManagerScreen(
+                                hasPermission = viewModel.hasPermission,
+                                isScanning = viewModel.isScanning,
+                                statusMessage = viewModel.statusMessage,
+                                progress = viewModel.progress,
+                                summary = viewModel.summary,
+                                currentPath = viewModel.currentPath,
+                                canNavigateUp = viewModel.canNavigateUp,
+                                viewMode = viewModel.viewMode,
+                                selectedExtension = viewModel.selectedExtension,
+                                searchQuery = viewModel.searchQuery,
+                                sortOption = viewModel.sortOption,
+                                sortDescending = viewModel.sortDescending,
+                                selectionMode = viewModel.selectionMode,
+                                selectedPaths = viewModel.selectedPaths,
+                                onViewModeChange = viewModel::onViewModeChange,
+                                onExtensionClick = viewModel::onExtensionClick,
+                                onSearchQueryChange = viewModel::onSearchQueryChange,
+                                onSortOptionChange = viewModel::onSortOptionChange,
+                                onToggleSortDirection = viewModel::onToggleSortDirection,
+                                onExitSelectionMode = viewModel::clearSelection,
+                                onEntryLongPress = viewModel::onEntryLongPress,
+                                onToggleEntrySelection = viewModel::onToggleEntrySelection,
+                                onToggleSelectAll = viewModel::onToggleSelectAll,
+                                onRequestBatchMove = {
+                                    if (viewModel.selectedPaths.isNotEmpty()) viewModel.confirmBatchMove = true
+                                },
+                                onRequestBatchDelete = {
+                                    if (viewModel.selectedPaths.isNotEmpty()) viewModel.confirmBatchDelete = true
+                                },
+                                onRequestExport = { viewModel.showExportFormatDialog = true },
+                                onNavigateUp = viewModel::navigateUp,
+                                onScanClick = rescan,
+                                onCancel = {
+                                    viewModel.cancelScan()
+                                    scanNotifier.cancelNotification()
+                                    wasScanning = false
+                                },
+                                onOpenSettings = ::openManageStorageSettings,
+                                onEntryClick = { entry ->
+                                    if (entry.isDirectory) {
+                                        viewModel.openDirectory(File(entry.path))
+                                    } else {
+                                        viewModel.inspectedFile = entry
+                                    }
+                                },
+                                onDeleteClick = { entry ->
+                                    viewModel.pendingDeleteEntry = entry
+                                }
+                            )
                         }
-                    },
-                    onDeleteClick = { entry ->
-                        viewModel.pendingDeleteEntry = entry
                     }
-                )
+                }
 
                 if (viewModel.showExportFormatDialog) {
                     AlertDialog(
@@ -366,6 +379,27 @@ class MainActivity : ComponentActivity() {
         ensureStorageAccess()
     }
 
+    private fun extractProgressFraction(value: Any?): Float {
+        val raw = when (value) {
+            null -> 0f
+            is Float -> value
+            is Double -> value.toFloat()
+            is Int -> value.toFloat()
+            is Long -> value.toFloat()
+            is Number -> value.toFloat()
+            is ScanProgress -> {
+                if (value.totalFilesEstimate > 0) {
+                    value.scannedFiles.toFloat() / value.totalFilesEstimate
+                } else {
+                    0f
+                }
+            }
+            else -> 0f
+        }
+        if (raw.isNaN() || raw.isInfinite()) return 0f
+        return if (raw < 0f) 0f else if (raw > 1f) 1f else raw
+    }
+
     private fun hasStoragePermission(): Boolean {
         return when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
@@ -478,4 +512,17 @@ class MainActivity : ComponentActivity() {
             viewModel.setStatus("Unable to share ${file.name}.")
         }
     }
+}
+
+@Composable
+private fun DeveloperWatermark(modifier: Modifier = Modifier) {
+    Text(
+        text = "Built by Nagi",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        textAlign = TextAlign.Center
+    )
 }
