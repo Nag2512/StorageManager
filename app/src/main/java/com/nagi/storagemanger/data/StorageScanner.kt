@@ -2,162 +2,153 @@ package com.nagi.storagemanger.data
 
 import android.os.Environment
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class FolderStats(
+data class FolderSize(
     val name: String,
     val path: String,
     val totalBytes: Long,
-    val fileCount: Long,
-    val folderCount: Long,
-    val skippedEntries: Long
+    val fileCount: Int,
+    val isDirectory: Boolean = true
 )
 
 data class ScanSummary(
     val rootPath: String,
     val totalBytes: Long,
-    val totalFiles: Long,
+    val totalFiles: Int,
     val durationMs: Long,
-    val folders: List<FolderStats>
+    val folders: List<FolderSize>
 )
 
 data class ScanProgress(
-    val currentFolder: String,
     val scannedTopLevel: Int,
     val totalTopLevel: Int,
+    val currentFolder: String,
     val filesSoFar: Long
 )
 
 class StorageScanner {
 
     suspend fun scanExternalStorage(
-        rootDir: File = Environment.getExternalStorageDirectory(),
+        onProgress: (ScanProgress) -> Unit = {}
+    ): ScanSummary {
+        val rootDir = Environment.getExternalStorageDirectory()
+        return scanDirectory(rootDir, onProgress)
+    }
+
+    suspend fun scanDirectory(
+        targetDir: File,
         onProgress: (ScanProgress) -> Unit = {}
     ): ScanSummary = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
-        val entries = rootDir.listFiles()?.sortedBy { it.name.lowercase() }.orEmpty()
 
-        val folders = mutableListOf<FolderStats>()
-        var rootFileBytes = 0L
-        var rootFileCount = 0L
-        var grandTotalBytes = 0L
-        var grandTotalFiles = 0L
+        if (!targetDir.exists() || !targetDir.canRead()) {
+            return@withContext ScanSummary(
+                rootPath = targetDir.absolutePath,
+                totalBytes = 0L,
+                totalFiles = 0,
+                durationMs = System.currentTimeMillis() - startTime,
+                folders = emptyList()
+            )
+        }
 
-        entries.forEachIndexed { index, entry ->
-            currentCoroutineContext().ensureActive()
+        val children = targetDir.listFiles()?.sortedBy { it.name.lowercase() }.orEmpty()
+        val totalTopLevel = children.size
+        var filesSoFar = 0L
+        var totalBytes = 0L
+        var totalFiles = 0
+        val entries = ArrayList<FolderSize>(children.size)
+
+        children.forEachIndexed { index, child ->
+            ensureActive()
 
             onProgress(
                 ScanProgress(
-                    currentFolder = entry.name,
-                    scannedTopLevel = index,
-                    totalTopLevel = entries.size,
-                    filesSoFar = grandTotalFiles
+                    scannedTopLevel = index + 1,
+                    totalTopLevel = totalTopLevel,
+                    currentFolder = child.name,
+                    filesSoFar = filesSoFar
                 )
             )
 
-            if (entry.isDirectory && !isSymlink(entry)) {
-                val stats = measureDirectoryRecursive(entry)
-                folders += stats
-                grandTotalBytes += stats.totalBytes
-                grandTotalFiles += stats.fileCount
-            } else if (entry.isFile && !isSymlink(entry)) {
-                val size = entry.length().coerceAtLeast(0L)
-                rootFileBytes += size
-                rootFileCount += 1L
-                grandTotalBytes += size
-                grandTotalFiles += 1L
+            if (child.isDirectory) {
+                val stats = measureDirectory(child) { deltaFiles ->
+                    filesSoFar += deltaFiles
+                }
+                totalBytes += stats.bytes
+                totalFiles += stats.files
+                entries.add(
+                    FolderSize(
+                        name = child.name,
+                        path = child.absolutePath,
+                        totalBytes = stats.bytes,
+                        fileCount = stats.files,
+                        isDirectory = true
+                    )
+                )
+            } else {
+                val size = child.length().coerceAtLeast(0L)
+                filesSoFar += 1L
+                totalBytes += size
+                totalFiles += 1
+                entries.add(
+                    FolderSize(
+                        name = child.name,
+                        path = child.absolutePath,
+                        totalBytes = size,
+                        fileCount = 1,
+                        isDirectory = false
+                    )
+                )
             }
         }
 
-        if (rootFileCount > 0L) {
-            folders += FolderStats(
-                name = "[Root files]",
-                path = rootDir.absolutePath,
-                totalBytes = rootFileBytes,
-                fileCount = rootFileCount,
-                folderCount = 0L,
-                skippedEntries = 0L
-            )
-        }
-
-        val sortedFolders = folders.sortedByDescending { it.totalBytes }
-        val durationMs = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
-
+        val sortedEntries = entries.sortedByDescending { it.totalBytes }
         ScanSummary(
-            rootPath = rootDir.absolutePath,
-            totalBytes = grandTotalBytes,
-            totalFiles = grandTotalFiles,
-            durationMs = durationMs,
-            folders = sortedFolders
+            rootPath = targetDir.absolutePath,
+            totalBytes = totalBytes,
+            totalFiles = totalFiles,
+            durationMs = System.currentTimeMillis() - startTime,
+            folders = sortedEntries
         )
     }
 
-    private suspend fun measureDirectoryRecursive(dir: File): FolderStats {
-        var totalBytes = 0L
-        var fileCount = 0L
-        var folderCount = 0L
-        var skipped = 0L
+    private data class DirStats(
+        val bytes: Long,
+        val files: Int
+    )
 
+    private fun measureDirectory(
+        dir: File,
+        onFilesBatch: (Long) -> Unit
+    ): DirStats {
+        var bytes = 0L
+        var files = 0
         val stack = ArrayDeque<File>()
         stack.addLast(dir)
 
         while (stack.isNotEmpty()) {
-            currentCoroutineContext().ensureActive()
             val current = stack.removeLast()
+            val items = current.listFiles() ?: continue
+            var batchFiles = 0L
 
-            val children = try {
-                current.listFiles()
-            } catch (_: SecurityException) {
-                skipped += 1L
-                null
+            for (item in items) {
+                if (item.isDirectory) {
+                    stack.addLast(item)
+                } else {
+                    bytes += item.length().coerceAtLeast(0L)
+                    files += 1
+                    batchFiles += 1L
+                }
             }
 
-            if (children == null) {
-                if (current != dir) skipped += 1L
-                continue
-            }
-
-            for (child in children) {
-                if (isSymlink(child)) {
-                    skipped += 1L
-                    continue
-                }
-
-                try {
-                    if (child.isDirectory) {
-                        folderCount += 1L
-                        stack.addLast(child)
-                    } else if (child.isFile) {
-                        totalBytes += child.length().coerceAtLeast(0L)
-                        fileCount += 1L
-                    }
-                } catch (_: SecurityException) {
-                    skipped += 1L
-                }
+            if (batchFiles > 0L) {
+                onFilesBatch(batchFiles)
             }
         }
 
-        return FolderStats(
-            name = dir.name,
-            path = dir.absolutePath,
-            totalBytes = totalBytes,
-            fileCount = fileCount,
-            folderCount = folderCount,
-            skippedEntries = skipped
-        )
-    }
-
-    private fun isSymlink(file: File): Boolean {
-        return try {
-            val canonical = file.canonicalFile
-            val absolute = file.absoluteFile
-            canonical.parentFile?.absolutePath != absolute.parentFile?.absolutePath &&
-                    file.path != canonical.path
-        } catch (_: Exception) {
-            true
-        }
+        return DirStats(bytes = bytes, files = files)
     }
 }
