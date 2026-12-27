@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.MoreVert
@@ -155,6 +156,7 @@ class MainActivity : ComponentActivity() {
     private var showExportFormatDialog by mutableStateOf(false)
     private var pendingDeleteEntry by mutableStateOf<FolderSize?>(null)
     private var confirmBatchDelete by mutableStateOf(false)
+    private var confirmBatchMove by mutableStateOf(false)
     private var inspectedFile by mutableStateOf<FolderSize?>(null)
 
     private val dirStack = mutableStateListOf<File>()
@@ -178,7 +180,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             StorageMangerTheme {
+                val rootPath = Environment.getExternalStorageDirectory().absolutePath
                 val currentDir = dirStack.lastOrNull()
+                val currentPath = currentDir?.absolutePath ?: rootPath
                 val canNavigateUp = when (viewMode) {
                     ViewMode.EXTENSIONS -> selectedExtension != null
                     ViewMode.FOLDERS -> dirStack.size > 1
@@ -198,7 +202,7 @@ class MainActivity : ComponentActivity() {
                     statusMessage = statusMessage,
                     progress = progress,
                     summary = summary,
-                    currentPath = currentDir?.absolutePath ?: Environment.getExternalStorageDirectory().absolutePath,
+                    currentPath = currentPath,
                     canNavigateUp = canNavigateUp,
                     viewMode = viewMode,
                     selectedExtension = selectedExtension,
@@ -257,6 +261,9 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
+                    onRequestBatchMove = {
+                        if (selectedPaths.isNotEmpty()) confirmBatchMove = true
+                    },
                     onRequestBatchDelete = {
                         if (selectedPaths.isNotEmpty()) confirmBatchDelete = true
                     },
@@ -304,6 +311,35 @@ class MainActivity : ComponentActivity() {
                         },
                         dismissButton = {
                             TextButton(onClick = { showExportFormatDialog = false }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
+                if (confirmBatchMove) {
+                    val count = selectedPaths.size
+                    AlertDialog(
+                        onDismissRequest = { confirmBatchMove = false },
+                        title = { Text("Move $count selected to SD?") },
+                        text = {
+                            Text(
+                                "Copies $count selected items to the SD card preserving folder structure, " +
+                                        "with _ext added to the target folder name before deleting from internal storage."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    confirmBatchMove = false
+                                    moveBatchToSdCard(selectedPaths.toList(), rootPath)
+                                }
+                            ) {
+                                Text("Move")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { confirmBatchMove = false }) {
                                 Text("Cancel")
                             }
                         }
@@ -546,6 +582,131 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun findSdCardRoot(): File? {
+        val externalDirs = getExternalFilesDirs(null).orEmpty()
+        for (dir in externalDirs) {
+            if (dir == null) continue
+            val removable = runCatching { Environment.isExternalStorageRemovable(dir) }.getOrDefault(false)
+            if (!removable) continue
+            var current: File? = dir
+            while (current != null) {
+                if (current.name == "Android") {
+                    val root = current.parentFile
+                    if (root != null && root.exists() && root.canWrite()) return root
+                }
+                current = current.parentFile
+            }
+        }
+        return null
+    }
+
+    private fun suffixExt(segment: String): String =
+        if (segment.endsWith("_ext")) segment else "${segment}_ext"
+
+    private fun resolveSdDestination(
+        src: File,
+        sdRoot: File,
+        normalizedBase: String
+    ): File {
+        val rel = if (src.absolutePath.startsWith("$normalizedBase/")) {
+            src.absolutePath.removePrefix("$normalizedBase/")
+        } else {
+            src.name
+        }
+
+        val parts = rel.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return File(sdRoot, src.name)
+
+        return if (src.isDirectory) {
+            val mapped = parts.mapIndexed { idx, segment ->
+                if (idx == parts.lastIndex) suffixExt(segment) else segment
+            }
+            File(sdRoot, mapped.joinToString("/"))
+        } else {
+            if (parts.size == 1) {
+                File(sdRoot, parts.first())
+            } else {
+                val mapped = parts.mapIndexed { idx, segment ->
+                    if (idx == parts.lastIndex - 1) suffixExt(segment) else segment
+                }
+                File(sdRoot, mapped.joinToString("/"))
+            }
+        }
+    }
+
+    private fun copyAndDeleteFile(src: File, dst: File): Boolean {
+        return try {
+            dst.parentFile?.mkdirs()
+            src.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            dst.setLastModified(src.lastModified())
+            if (dst.exists() && dst.length() == src.length()) {
+                src.delete()
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun copyAndDeleteDir(srcDir: File, dstDir: File): Boolean {
+        val items = srcDir.walkTopDown().toList()
+        for (item in items) {
+            val rel = item.relativeTo(srcDir).path
+            val target = File(dstDir, rel)
+            if (item.isDirectory) {
+                target.mkdirs()
+            } else if (!copyAndDeleteFile(item, target)) {
+                return false
+            }
+        }
+        return srcDir.deleteRecursively()
+    }
+
+    private fun moveBatchToSdCard(paths: List<String>, baseRootPath: String) {
+        lifecycleScope.launch {
+            val sdRoot = withContext(Dispatchers.IO) { findSdCardRoot() }
+            if (sdRoot == null) {
+                statusMessage = "No writable SD card detected."
+                return@launch
+            }
+
+            val normalizedBase = baseRootPath.trimEnd('/')
+            val (moved, failed) = withContext(Dispatchers.IO) {
+                var ok = 0
+                var fail = 0
+
+                for (path in paths) {
+                    val src = File(path)
+                    if (!src.exists()) {
+                        fail++
+                        continue
+                    }
+                    val dst = resolveSdDestination(src, sdRoot, normalizedBase)
+                    val success = if (src.isDirectory) {
+                        copyAndDeleteDir(src, dst)
+                    } else {
+                        copyAndDeleteFile(src, dst)
+                    }
+                    if (success) ok++ else fail++
+                }
+                ok to fail
+            }
+
+            clearSelection()
+            statusMessage = if (failed == 0) {
+                "Moved $moved items to ${sdRoot.name} (*_ext)"
+            } else {
+                "Moved $moved items, $failed failed (SD write restriction?)"
+            }
+            startScanIfPermitted()
+        }
+    }
+
     private fun guessMimeType(file: File): String {
         val ext = file.extension.lowercase(Locale.US)
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
@@ -727,6 +888,7 @@ private fun StorageManagerScreen(
     onEntryLongPress: (FolderSize) -> Unit,
     onToggleEntrySelection: (FolderSize) -> Unit,
     onToggleSelectAll: (List<String>) -> Unit,
+    onRequestBatchMove: () -> Unit,
     onRequestBatchDelete: () -> Unit,
     onRequestExport: () -> Unit,
     onNavigateUp: () -> Unit,
@@ -925,15 +1087,11 @@ private fun StorageManagerScreen(
             }
 
             if (selectionMode) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { onToggleSelectAll(selectablePaths) },
                         enabled = selectablePaths.isNotEmpty(),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(
                             imageVector = if (allVisibleSelected) {
@@ -947,13 +1105,26 @@ private fun StorageManagerScreen(
                         Text(if (allVisibleSelected) "Deselect all" else "Select all")
                     }
                     if (selectedPaths.isNotEmpty()) {
-                        Button(
-                            onClick = onRequestBatchDelete,
-                            modifier = Modifier.weight(1f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(imageVector = Icons.Default.Delete, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Delete (${selectedPaths.size})")
+                            OutlinedButton(
+                                onClick = onRequestBatchMove,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(imageVector = Icons.Default.DriveFileMove, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Move to SD")
+                            }
+                            Button(
+                                onClick = onRequestBatchDelete,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(imageVector = Icons.Default.Delete, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Delete (${selectedPaths.size})")
+                            }
                         }
                     }
                 }
