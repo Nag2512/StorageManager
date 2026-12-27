@@ -9,13 +9,16 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.util.Log
+import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.nagi.storagemanger.data.ScanSummary
 import com.nagi.storagemanger.data.StorageScanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -23,6 +26,10 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
 
     private lateinit var statusText: TextView
+    private lateinit var rescanButton: Button
+    private lateinit var cancelButton: Button
+    private lateinit var settingsButton: Button
+
     private var hasPromptedForManageStorage = false
 
     private val scanner = StorageScanner()
@@ -36,8 +43,7 @@ class MainActivity : ComponentActivity() {
 
     private val manageStorageLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            val granted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    Environment.isExternalStorageManager()
+            val granted = hasStoragePermission()
             onStorageAccessResult(granted)
         }
 
@@ -46,17 +52,66 @@ class MainActivity : ComponentActivity() {
 
         statusText = TextView(this).apply {
             text = "Checking storage access..."
-            textSize = 16f
+            textSize = 15f
+        }
+
+        rescanButton = Button(this).apply {
+            text = "Rescan"
+            setOnClickListener { startScanIfPermitted() }
+        }
+
+        cancelButton = Button(this).apply {
+            text = "Cancel"
+            isEnabled = false
+            setOnClickListener { cancelScan() }
+        }
+
+        settingsButton = Button(this).apply {
+            text = "Open Settings"
+            setOnClickListener { openManageStorageSettings() }
+        }
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rescanButton)
+            addView(cancelButton)
+        }
+
+        val scrollView = ScrollView(this).apply {
+            addView(statusText)
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 120, 48, 48)
-            addView(statusText)
+            addView(buttonRow)
+            addView(settingsButton)
+            addView(scrollView)
         }
         setContentView(root)
 
         ensureStorageAccess()
+    }
+
+    override fun onDestroy() {
+        scanJob?.cancel()
+        super.onDestroy()
+    }
+
+    private fun hasStoragePermission(): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q ->
+                checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+            else -> {
+                val readOk = checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                val writeOk = checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                readOk && writeOk
+            }
+        }
     }
 
     private fun ensureStorageAccess() {
@@ -86,41 +141,84 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openManageStorageSettings() {
-        val appSpecificIntent = Intent(
-            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.parse("package:$packageName")
-        )
-        try {
-            manageStorageLauncher.launch(appSpecificIntent)
-        } catch (_: ActivityNotFoundException) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appSpecificIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
             try {
-                manageStorageLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                manageStorageLauncher.launch(appSpecificIntent)
+                return
             } catch (_: ActivityNotFoundException) {
-                onStorageAccessResult(false)
+                // Fall through to generic all-files settings
             }
+        }
+
+        val fallbackIntent = Intent(Settings.ACTION_SETTINGS)
+        try {
+            startActivity(fallbackIntent)
+        } catch (_: ActivityNotFoundException) {
+            statusText.text = "Unable to open Settings automatically."
         }
     }
 
     private fun onStorageAccessResult(granted: Boolean) {
         if (!granted) {
             scanJob?.cancel()
-            statusText.text = "Storage access: DENIED\nEnable All files access in Settings to scan."
+            setRunningState(isScanning = false)
+            settingsButton.visibility = android.view.View.VISIBLE
+            statusText.text = "Storage access: DENIED\nTap Open Settings to grant All files access."
             return
         }
 
+        settingsButton.visibility = android.view.View.GONE
+        startScan()
+    }
+
+    private fun startScanIfPermitted() {
+        if (hasStoragePermission()) {
+            settingsButton.visibility = android.view.View.GONE
+            startScan()
+        } else {
+            ensureStorageAccess()
+        }
+    }
+
+    private fun startScan() {
         scanJob?.cancel()
+        setRunningState(isScanning = true)
         statusText.text = "Storage access: GRANTED\nScanning storage..."
 
         scanJob = lifecycleScope.launch {
-            val summary = scanner.scanExternalStorage { progress ->
-                runOnUiThread {
-                    statusText.text =
-                        "Scanning (${progress.scannedTopLevel}/${progress.totalTopLevel}): ${progress.currentFolder}\n" +
-                                "Files so far: ${progress.filesSoFar}"
+            try {
+                val summary = scanner.scanExternalStorage { progress ->
+                    runOnUiThread {
+                        if (scanJob?.isActive == true) {
+                            statusText.text =
+                                "Scanning (${progress.scannedTopLevel}/${progress.totalTopLevel}): ${progress.currentFolder}\n" +
+                                        "Files so far: ${progress.filesSoFar}"
+                        }
+                    }
                 }
+                renderScanSummary(summary)
+            } catch (_: CancellationException) {
+                statusText.text = "Scan cancelled. Tap Rescan to run again."
+            } catch (e: Exception) {
+                Log.e("StorageScanner", "Scan failed", e)
+                statusText.text = "Scan failed: ${e.message ?: "unknown error"}\nTap Rescan to retry."
+            } finally {
+                setRunningState(isScanning = false)
             }
-            renderScanSummary(summary)
         }
+    }
+
+    private fun cancelScan() {
+        scanJob?.cancel()
+    }
+
+    private fun setRunningState(isScanning: Boolean) {
+        rescanButton.isEnabled = !isScanning
+        cancelButton.isEnabled = isScanning
     }
 
     private fun renderScanSummary(summary: ScanSummary) {
