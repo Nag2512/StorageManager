@@ -5,13 +5,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 data class FolderSize(
     val name: String,
     val path: String,
     val totalBytes: Long,
     val fileCount: Int,
-    val isDirectory: Boolean = true
+    val isDirectory: Boolean = true,
+    val lastModified: Long = 0L
+)
+
+data class ExtensionGroup(
+    val extension: String,
+    val totalBytes: Long,
+    val fileCount: Int,
+    val lastModified: Long = 0L,
+    val files: List<FolderSize> = emptyList()
 )
 
 data class ScanSummary(
@@ -19,7 +29,8 @@ data class ScanSummary(
     val totalBytes: Long,
     val totalFiles: Int,
     val durationMs: Long,
-    val folders: List<FolderSize>
+    val folders: List<FolderSize>,
+    val extensionGroups: List<ExtensionGroup> = emptyList()
 )
 
 data class ScanProgress(
@@ -50,16 +61,18 @@ class StorageScanner {
                 totalBytes = 0L,
                 totalFiles = 0,
                 durationMs = System.currentTimeMillis() - startTime,
-                folders = emptyList()
+                folders = emptyList(),
+                extensionGroups = emptyList()
             )
         }
 
-        val children = targetDir.listFiles()?.sortedBy { it.name.lowercase() }.orEmpty()
+        val children = targetDir.listFiles()?.sortedBy { it.name.lowercase(Locale.US) }.orEmpty()
         val totalTopLevel = children.size
         var filesSoFar = 0L
         var totalBytes = 0L
         var totalFiles = 0
         val entries = ArrayList<FolderSize>(children.size)
+        val extMap = HashMap<String, MutableExtStats>()
 
         children.forEachIndexed { index, child ->
             ensureActive()
@@ -73,8 +86,10 @@ class StorageScanner {
                 )
             )
 
+            val modifiedAt = child.lastModified().coerceAtLeast(0L)
+
             if (child.isDirectory) {
-                val stats = measureDirectory(child) { deltaFiles ->
+                val stats = measureDirectory(child, extMap) { deltaFiles ->
                     filesSoFar += deltaFiles
                 }
                 totalBytes += stats.bytes
@@ -85,7 +100,8 @@ class StorageScanner {
                         path = child.absolutePath,
                         totalBytes = stats.bytes,
                         fileCount = stats.files,
-                        isDirectory = true
+                        isDirectory = true,
+                        lastModified = modifiedAt
                     )
                 )
             } else {
@@ -93,25 +109,37 @@ class StorageScanner {
                 filesSoFar += 1L
                 totalBytes += size
                 totalFiles += 1
-                entries.add(
-                    FolderSize(
-                        name = child.name,
-                        path = child.absolutePath,
-                        totalBytes = size,
-                        fileCount = 1,
-                        isDirectory = false
-                    )
+                val fileEntry = FolderSize(
+                    name = child.name,
+                    path = child.absolutePath,
+                    totalBytes = size,
+                    fileCount = 1,
+                    isDirectory = false,
+                    lastModified = modifiedAt
                 )
+                recordExtension(extMap, fileEntry)
+                entries.add(fileEntry)
             }
         }
 
         val sortedEntries = entries.sortedByDescending { it.totalBytes }
+        val sortedExtensions = extMap.map { (ext, stat) ->
+            ExtensionGroup(
+                extension = ext,
+                totalBytes = stat.bytes,
+                fileCount = stat.files,
+                lastModified = stat.lastModified,
+                files = stat.filesList.sortedByDescending { it.totalBytes }
+            )
+        }.sortedByDescending { it.totalBytes }
+
         ScanSummary(
             rootPath = targetDir.absolutePath,
             totalBytes = totalBytes,
             totalFiles = totalFiles,
             durationMs = System.currentTimeMillis() - startTime,
-            folders = sortedEntries
+            folders = sortedEntries,
+            extensionGroups = sortedExtensions
         )
     }
 
@@ -120,8 +148,36 @@ class StorageScanner {
         val files: Int
     )
 
+    private data class MutableExtStats(
+        var bytes: Long = 0L,
+        var files: Int = 0,
+        var lastModified: Long = 0L,
+        val filesList: ArrayList<FolderSize> = ArrayList()
+    )
+
+    private fun normalizeExtension(fileName: String): String {
+        val dotIndex = fileName.lastIndexOf('.')
+        if (dotIndex <= 0 || dotIndex == fileName.lastIndex) return "no ext"
+        return fileName.substring(dotIndex + 1).lowercase(Locale.US)
+    }
+
+    private fun recordExtension(
+        extMap: HashMap<String, MutableExtStats>,
+        entry: FolderSize
+    ) {
+        val ext = normalizeExtension(entry.name)
+        val bucket = extMap.getOrPut(ext) { MutableExtStats() }
+        bucket.bytes += entry.totalBytes
+        bucket.files += 1
+        if (entry.lastModified > bucket.lastModified) {
+            bucket.lastModified = entry.lastModified
+        }
+        bucket.filesList.add(entry)
+    }
+
     private fun measureDirectory(
         dir: File,
+        extMap: HashMap<String, MutableExtStats>,
         onFilesBatch: (Long) -> Unit
     ): DirStats {
         var bytes = 0L
@@ -138,9 +194,22 @@ class StorageScanner {
                 if (item.isDirectory) {
                     stack.addLast(item)
                 } else {
-                    bytes += item.length().coerceAtLeast(0L)
+                    val size = item.length().coerceAtLeast(0L)
+                    val modifiedAt = item.lastModified().coerceAtLeast(0L)
+                    bytes += size
                     files += 1
                     batchFiles += 1L
+                    recordExtension(
+                        extMap,
+                        FolderSize(
+                            name = item.name,
+                            path = item.absolutePath,
+                            totalBytes = size,
+                            fileCount = 1,
+                            isDirectory = false,
+                            lastModified = modifiedAt
+                        )
+                    )
                 }
             }
 
