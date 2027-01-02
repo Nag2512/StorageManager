@@ -41,8 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModelProvider
+import com.nagi.storagemanger.data.ScanProgress as DataScanProgress
 import com.nagi.storagemanger.scan.ScanNotifier
-import com.nagi.storagemanger.scan.ScanProgress
+import com.nagi.storagemanger.scan.ScanProgress as NotifierScanProgress
 import com.nagi.storagemanger.ui.DeleteConfirmDialog
 import com.nagi.storagemanger.ui.FileInfoDialog
 import com.nagi.storagemanger.ui.StorageManagerScreen
@@ -91,9 +92,10 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(
                     viewModel.isScanning,
                     viewModel.progress,
-                    viewModel.statusMessage
+                    viewModel.statusMessage,
+                    viewModel.summary
                 ) {
-                    val current: Float = extractProgressFraction(viewModel.progress)
+                    val dataProgress: DataScanProgress? = viewModel.progress
 
                     if (viewModel.isScanning) {
                         wasScanning = true
@@ -103,7 +105,7 @@ class MainActivity : ComponentActivity() {
                     val isCancelled = !viewModel.isScanning && "cancel" in statusLower
                     val isFinished = !viewModel.isScanning && !isCancelled && (
                             wasScanning ||
-                                    current > 0f ||
+                                    viewModel.summary != null ||
                                     "complete" in statusLower ||
                                     "done" in statusLower ||
                                     "finished" in statusLower
@@ -113,26 +115,29 @@ class MainActivity : ComponentActivity() {
                         return@LaunchedEffect
                     }
 
-                    val totalEstimate = 1000
-                    val scannedEstimate = if (isFinished && current == 0f) {
-                        totalEstimate
-                    } else {
-                        (current * totalEstimate).toInt().coerceIn(0, totalEstimate)
+                    val scannedFiles = viewModel.summary?.totalFiles ?: 0
+                    val totalEstimate = if (isFinished) scannedFiles else 0
+                    val bytesScanned = when {
+                        isFinished && viewModel.summary != null -> viewModel.summary!!.totalBytes
+                        else -> 0L
                     }
 
                     scanNotifier.notifyProgress(
-                        state = ScanProgress(
+                        state = NotifierScanProgress(
                             isScanning = viewModel.isScanning,
-                            currentFolder = viewModel.statusMessage.ifBlank {
-                                if (isFinished) "Scan complete" else "Scanning"
+                            currentFolder = if (isFinished) {
+                                "Scan complete"
+                            } else {
+                                dataProgress?.currentFolder?.ifBlank { null }
+                                    ?: viewModel.statusMessage.ifBlank { "Scanning" }
                             },
-                            scannedFiles = scannedEstimate,
-                            totalFilesEstimate = if (viewModel.isScanning && current <= 0f) 0 else totalEstimate,
-                            bytesScanned = 0L,
+                            scannedFiles = scannedFiles,
+                            totalFilesEstimate = totalEstimate,
+                            bytesScanned = bytesScanned,
                             isFinished = isFinished,
                             isCancelled = isCancelled
                         ),
-                        force = true
+                        force = isFinished || isCancelled
                     )
 
                     if (isFinished || isCancelled) {
@@ -377,27 +382,6 @@ class MainActivity : ComponentActivity() {
         }
 
         ensureStorageAccess()
-    }
-
-    private fun extractProgressFraction(value: Any?): Float {
-        val raw = when (value) {
-            null -> 0f
-            is Float -> value
-            is Double -> value.toFloat()
-            is Int -> value.toFloat()
-            is Long -> value.toFloat()
-            is Number -> value.toFloat()
-            is ScanProgress -> {
-                if (value.totalFilesEstimate > 0) {
-                    value.scannedFiles.toFloat() / value.totalFilesEstimate
-                } else {
-                    0f
-                }
-            }
-            else -> 0f
-        }
-        if (raw.isNaN() || raw.isInfinite()) return 0f
-        return if (raw < 0f) 0f else if (raw > 1f) 1f else raw
     }
 
     private fun hasStoragePermission(): Boolean {

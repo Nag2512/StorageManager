@@ -310,6 +310,8 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 val result = scanner.scanDirectory(targetDir) { scanProgress ->
                     if (scanJob?.isActive == true) {
                         progress = scanProgress
+                        val folder = scanProgress.currentFolder.ifBlank { targetDir.name.ifEmpty { "/" } }
+                        statusMessage = "Scanning $folder..."
                     }
                 }
                 summary = result
@@ -318,7 +320,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 ) {
                     selectedExtension = null
                 }
-                statusMessage = "Scan complete (${result.durationMs} ms)"
+                statusMessage = "Scan complete (${result.totalFiles} files, ${result.durationMs} ms)"
                 Log.d(
                     "StorageScanner",
                     "${result.rootPath}: ${formatBytes(result.totalBytes)} (${result.totalFiles} files)"
@@ -330,7 +332,6 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 statusMessage = "Scan failed: ${e.message ?: "unknown error"}"
             } finally {
                 isScanning = false
-                progress = null
             }
         }
     }

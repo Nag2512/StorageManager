@@ -45,22 +45,33 @@ class ScanNotifier(private val context: Context) {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val percent = if (state.totalFilesEstimate > 0) {
+            ((state.scannedFiles.toFloat() / state.totalFilesEstimate) * 100f)
+                .toInt()
+                .coerceIn(0, 100)
+        } else {
+            null
+        }
+
+        val title = when {
+            state.isCancelled -> "Scan cancelled"
+            state.isFinished -> "Scan complete"
+            percent != null -> "Scanning storage… $percent%"
+            else -> "Scanning storage…"
+        }
+
+        val text = when {
+            state.isFinished -> "${state.scannedFiles} files scanned"
+            state.currentFolder.isNotBlank() && state.scannedFiles > 0 ->
+                "${state.currentFolder} · ${state.scannedFiles} files"
+            state.currentFolder.isNotBlank() -> state.currentFolder
+            else -> "${state.scannedFiles} files scanned"
+        }
+
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(
-                when {
-                    state.isCancelled -> "Scan cancelled"
-                    state.isFinished -> "Scan complete"
-                    else -> "Scanning storage…"
-                }
-            )
-            .setContentText(
-                if (state.isFinished) {
-                    "${state.scannedFiles} files scanned"
-                } else {
-                    "${state.currentFolder} · ${state.scannedFiles} files"
-                }
-            )
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)
             .setOngoing(!state.isFinished && !state.isCancelled)
@@ -69,10 +80,11 @@ class ScanNotifier(private val context: Context) {
             if (state.totalFilesEstimate > 0) {
                 builder.setProgress(
                     state.totalFilesEstimate,
-                    state.scannedFiles.coerceAtMost(state.totalFilesEstimate),
+                    state.scannedFiles.coerceIn(0, state.totalFilesEstimate),
                     false
                 )
             } else {
+                // Indeterminate bar while discovering total file count
                 builder.setProgress(0, 0, true)
             }
         } else {
@@ -86,7 +98,7 @@ class ScanNotifier(private val context: Context) {
         ScanProgressBus.update(state)
 
         val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastNotifyMs < 300L) return
+        if (!force && now - lastNotifyMs < 250L) return
         lastNotifyMs = now
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
